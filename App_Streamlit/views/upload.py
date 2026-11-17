@@ -2,7 +2,7 @@ import pandas as pd
 import streamlit as st
 from sqlalchemy import text
 
-from src import config, ui
+from src import config, kpi, ui
 from src.db import ensure_schema, get_engine
 
 
@@ -37,8 +37,104 @@ def _alur_sistem(langkah=LANGKAH):
     st.markdown(html, unsafe_allow_html=True)
 
 
+
+
+# ------------------------------------------------------- cek template upload
+CHECK_ROWS = 1000
+
+
+def _template_checker():
+    """Memeriksa kecocokan kolom file dengan template raw data."""
+    with st.expander("📋 Cek Template Data Upload", expanded=True):
+        st.caption(
+            f"File raw data harus memiliki {len(kpi.TEMPLATE_COLUMNS)} kolom "
+            "dengan nama persis seperti template (huruf besar/kecil berpengaruh). "
+            "Kolom yang hilang atau salah nama akan ditolak dan harus diperbaiki "
+            "sebelum upload."
+        )
+
+        st.download_button(
+            "⬇ Unduh template (CSV)",
+            data=kpi.template_csv(),
+            file_name="template_raw_data.csv",
+            mime="text/csv",
+            key="upload_template_download",
+        )
+
+        st.code("\t".join(kpi.TEMPLATE_COLUMNS), language=None)
+
+        template_file = st.file_uploader(
+            "Cek file sebelum di-upload",
+            type=["csv", "txt", "xlsx", "xls"],
+            key="upload_template_checker",
+        )
+
+        if template_file is None:
+            return
+
+        try:
+            df_check = kpi.read_upload(template_file, nrows=CHECK_ROWS)
+        except Exception as e:
+            st.error(f"File tidak dapat dibaca: {e}")
+            return
+
+        result = kpi.validate_template(df_check)
+        st.caption(
+            f"Dicek: {len(df_check.columns)} kolom, "
+            f"{len(df_check):,} baris pertama (maksimal {CHECK_ROWS:,})."
+        )
+
+        if result.ok:
+            st.success("Template sesuai. File siap di-upload.")
+        else:
+            st.error(
+                "Template TIDAK sesuai. Perbaiki hal berikut lalu upload ulang:"
+            )
+            for message in result.errors:
+                st.markdown(f"- ❌ {message}")
+
+        for message in result.warnings:
+            st.warning(message)
+
+        actual_columns = set(map(str, df_check.columns))
+        status_rows = []
+
+        for column in kpi.TEMPLATE_COLUMNS:
+            if column in actual_columns:
+                status_rows.append((column, "✅ Sesuai"))
+            else:
+                alias = next(
+                    (
+                        old_name
+                        for old_name, expected_name in result.wrong_name.items()
+                        if expected_name == column
+                    ),
+                    None,
+                )
+                status_rows.append(
+                    (
+                        column,
+                        f"⚠️ Nama di file: '{alias}'"
+                        if alias
+                        else "❌ Tidak ditemukan",
+                    )
+                )
+
+        st.dataframe(
+            pd.DataFrame(
+                status_rows,
+                columns=["Kolom Template", "Status"],
+            ),
+            hide_index=True,
+            width="stretch",
+            height=300,
+        )
+
 def render():
     ui.header("Data Management", "Upload Raw Log EDC MTI")
+
+    # Bagian cek template sekarang berada di halaman Upload Raw Data.
+    _template_checker()
 
     with st.container(border=True):
         st.subheader("Upload File")

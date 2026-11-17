@@ -6,14 +6,15 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from src import config, db, kpi, ui
+from src import config, db, evaluasi, kpi, ui
 
 BLUE, RED = "#2563eb", "#dc2626"
 GROWTH_YEARS = config.GROWTH_YEARS
 PLOT_CFG = {"displayModeBar": False}
 MAP_CFG = {"displayModeBar": False, "scrollZoom": True}
 TABLE_LIMIT = 500          # batas baris yang dikirim ke browser
-NAV = ["Overview", "RFM Merchant", "Perbandingan Sales Harian", "Sales Growth Analysis"]
+NAV = ["Overview", "RFM Merchant", "Perbandingan Sales Harian", "Sales Growth Analysis",
+       "Evaluasi Sistem"]
 INDONESIA_CENTER = {"lat": -2.5, "lon": 118.0}
 
 
@@ -112,7 +113,7 @@ def _region_map(reg: pd.DataFrame):
         fig.update_layout(mapbox_layers=sat_layers)
     fig.update_layout(margin=dict(l=0, r=0, t=0, b=0),
                       coloraxis_colorbar=dict(title="%", thickness=10, len=0.7))
-    st.plotly_chart(fig, use_container_width=True, config=MAP_CFG)
+    st.plotly_chart(fig, width="stretch", config=MAP_CFG)
 
 
 # ------------------------------------------------------------- Sales Growth tab
@@ -130,7 +131,7 @@ def _growth_tab(yrs, w, k):
     missing = [y for y in needed if y not in yrs]
     if missing:
         st.warning(f"Data transaksi {', '.join(map(str, missing))} belum ada di Data Mart. "
-                   f"Upload raw data tahun tersebut lalu jalankan Proses ETL.")
+                   f"Upload raw data tahun tersebut (sesuai template) lalu jalankan Proses ETL.")
         return
 
     fb, fc = _year_filter(base, w, k), _year_filter(cur, w, k)
@@ -150,9 +151,9 @@ def _growth_tab(yrs, w, k):
                       color_discrete_sequence=[RED, BLUE],
                       labels={"value": "Sales Volume", "variable": "Tahun"})
         fig.update_layout(height=380, hovermode="x unified", margin=dict(l=0, r=0, t=10, b=0))
-        st.plotly_chart(fig, use_container_width=True, config=PLOT_CFG)
+        st.plotly_chart(fig, width="stretch", config=PLOT_CFG)
         st.dataframe(mon[["Bulan", f"Sales {base}", f"Sales {cur}", "Growth (%)"]],
-                     hide_index=True, use_container_width=True)
+                     hide_index=True, width="stretch")
         st.divider()
 
         st.markdown("#### Regional Sales Comparison")
@@ -161,8 +162,8 @@ def _growth_tab(yrs, w, k):
                      color_discrete_sequence=[RED, BLUE],
                      labels={"value": "Sales Volume", "variable": "Tahun", "region": "Wilayah"})
         fig.update_layout(height=400, margin=dict(l=0, r=0, t=10, b=0))
-        st.plotly_chart(fig, use_container_width=True, config=PLOT_CFG)
-        st.dataframe(reg.rename(columns={"region": "Wilayah"}), hide_index=True, use_container_width=True)
+        st.plotly_chart(fig, width="stretch", config=PLOT_CFG)
+        st.dataframe(reg.rename(columns={"region": "Wilayah"}), hide_index=True, width="stretch")
         st.caption(f"Growth = (Sales {cur} − Sales {base}) / Sales {base} × 100%  [Rumus 1]")
         return
 
@@ -182,16 +183,16 @@ def _growth_tab(yrs, w, k):
     fig = px.bar(mon, x="Bulan", y="sales", color_discrete_sequence=[RED if y == base else BLUE],
                  labels={"sales": "Sales Volume"})
     fig.update_layout(height=360, margin=dict(l=0, r=0, t=10, b=0))
-    st.plotly_chart(fig, use_container_width=True, config=PLOT_CFG)
+    st.plotly_chart(fig, width="stretch", config=PLOT_CFG)
 
     st.markdown(f"#### Regional Sales {y}")
     fig = px.bar(reg, x="region", y="sales", color_discrete_sequence=[RED if y == base else BLUE],
                  labels={"region": "Wilayah", "sales": "Sales Volume"})
     fig.update_layout(height=380, margin=dict(l=0, r=0, t=10, b=0))
-    st.plotly_chart(fig, use_container_width=True, config=PLOT_CFG)
+    st.plotly_chart(fig, width="stretch", config=PLOT_CFG)
     st.dataframe(reg[["region", "sales", "pct"]].rename(
         columns={"region": "Wilayah", "sales": "Sales", "pct": "Kontribusi %"}),
-        hide_index=True, use_container_width=True)
+        hide_index=True, width="stretch")
     st.caption("Kontribusi % = Regional Sales Volume / Total Sales Volume × 100%  [Rumus 2]")
 
 
@@ -203,20 +204,20 @@ def _overview(ft):
         _region_map(reg)
         st.dataframe(reg[["region", "sales", "pct"]].head(5).rename(
             columns={"region": "Wilayah", "sales": "Sales", "pct": "Kontribusi %"}),
-            hide_index=True, use_container_width=True)
+            hide_index=True, width="stretch")
     with r, _box("TOP MERCHANT CATEGORIES BY SALES VOLUME"):
         fig = px.bar(kpi.category_sales(ft), x="sales", y="merchant_type", orientation="h",
                      color_discrete_sequence=[BLUE])
         fig.update_layout(margin=dict(l=0, r=0, t=0, b=0), height=470,
                           xaxis_title=None, yaxis_title=None)
-        st.plotly_chart(fig, use_container_width=True, config=PLOT_CFG)
+        st.plotly_chart(fig, width="stretch", config=PLOT_CFG)
 
     l, r = st.columns([1, 1.6])
     with l, _box("PAYMENT CARD DISTRIBUTION (DEBIT & CREDIT CARD)"):
         fig = px.pie(kpi.card_distribution(ft), names="card_type", values="n", hole=.6,
                      color_discrete_sequence=[RED, BLUE])
         fig.update_layout(margin=dict(l=0, r=0, t=0, b=0), height=260)
-        st.plotly_chart(fig, use_container_width=True, config=PLOT_CFG)
+        st.plotly_chart(fig, width="stretch", config=PLOT_CFG)
     with r, _box("LATEST TRANSACTION DETAILS"):
         lt = kpi.latest_transactions(ft)
         lt["sales_volume"] = lt["sales_volume"].astype(float).map(ui.rupiah)
@@ -224,7 +225,7 @@ def _overview(ft):
             "transaction_key": "Transaction ID", "waktu": "Date & Time",
             "merchant_name_alz": "Merchant Name", "regional_performance": "Regional Area",
             "card_type": "Card Type", "sales_volume": "Amount (Rp)", "status_trx": "Status"}),
-            hide_index=True, use_container_width=True)
+            hide_index=True, width="stretch")
 
 
 # ------------------------------------------------------------------ RFM
@@ -236,11 +237,11 @@ def _rfm(ft):
         st.info("Tidak ada data untuk filter ini.")
         return
     x, y = st.columns([1, 2])
-    x.dataframe(df["segmen"].value_counts().reset_index(), hide_index=True, use_container_width=True)
+    x.dataframe(df["segmen"].value_counts().reset_index(), hide_index=True, width="stretch")
     top = df.sort_values("monetary", ascending=False).head(TABLE_LIMIT)
     y.dataframe(top[["MID", "merchant_name_alz", "recency", "frequency", "monetary",
                      "R", "F", "M", "segmen"]],
-                hide_index=True, use_container_width=True, height=300)
+                hide_index=True, width="stretch", height=300)
     y.caption(f"Menampilkan {len(top):,} merchant dengan monetary tertinggi dari {len(df):,} merchant.")
 
 
@@ -281,12 +282,12 @@ def _harian(t):
                      labels={"sales": "Sales Volume", "tanggal": "Tanggal",
                              "merchant_name_alz": "Merchant"})
         fig.update_layout(height=420, hovermode="x unified", margin=dict(l=0, r=0, t=10, b=0))
-        st.plotly_chart(fig, use_container_width=True, config=PLOT_CFG)
+        st.plotly_chart(fig, width="stretch", config=PLOT_CFG)
 
         pv = ds.pivot_table(index=["tanggal", "nama_hari"], columns="merchant_name_alz",
                             values="sales", fill_value=0)
         pv["Dominan"] = pv.idxmax(axis=1)
-        st.dataframe(pv, use_container_width=True)
+        st.dataframe(pv, width="stretch")
 
 
 # --------------------------------------------------------------------- render
@@ -300,7 +301,7 @@ def render():
         st.error(f"Tidak dapat membaca Data Mart: {e}")
         return
     if not yrs:
-        st.info("Data Mart masih kosong. Upload raw data lalu jalankan Proses ETL.")
+        st.info("Data Mart masih kosong. Upload raw data (sesuai template) lalu jalankan Proses ETL.")
         return
 
     h1, h2 = st.columns([6, 1])
@@ -349,5 +350,7 @@ def render():
         _rfm(ft)
     elif view == NAV[2]:
         _harian(t)
-    else:
+    elif view == NAV[3]:
         _growth_tab(yrs, w, k)
+    else:
+        evaluasi.render_panel()

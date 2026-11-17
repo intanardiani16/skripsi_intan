@@ -16,6 +16,7 @@ except ImportError:          # pyodbc tidak terpasang
 # --- SESUAIKAN dengan sql/schema.sql  ---
 FACT_TABLE = "dbo.FACT_TRANSAKSI_EDC"
 FACT_ID_COL = "transaction_key"
+FACT_AMOUNT_COL = "sales_volume"
 
 
 def _odbc_driver() -> str | None:
@@ -56,7 +57,8 @@ def get_engine():
             pool_recycle=1800,
         )
 
-    # Streamlit Cloud (Linux): pymssql, tanpa driver tambahan
+    # Streamlit Cloud (Linux): pymssql, tanpa driver tambahan.
+    # fast_executemany tidak ada di sini; etl.py memakai multi-row INSERT.
     url = URL.create(
         "mssql+pymssql",
         username=config.DB_USER,
@@ -101,13 +103,15 @@ def read_sql(sql: str, params: dict | None = None) -> pd.DataFrame:
 
 @st.cache_data(ttl=15, show_spinner=False)
 def data_version() -> str:
-    """'Sidik jari' dari fact table: jumlah baris + ID terbesar.
-    Berubah setiap kali ETL memuat/menghapus data."""
+    """'Sidik jari' fact table: jumlah baris + ID terbesar + total nominal.
+    Total nominal ditambahkan agar perubahan tetap terdeteksi walau jumlah
+    baris & ID sama (mis. setelah TRUNCATE lalu load ulang)."""
     sql = f"""
         SELECT CONCAT(
-            (SELECT COUNT_BIG(*) FROM {FACT_TABLE} WITH (NOLOCK)),
-            '-',
-            (SELECT ISNULL(MAX({FACT_ID_COL}), 0) FROM {FACT_TABLE} WITH (NOLOCK)))
+            COUNT_BIG(*), '-',
+            ISNULL(MAX({FACT_ID_COL}), 0), '-',
+            ISNULL(SUM(CAST({FACT_AMOUNT_COL} AS DECIMAL(38, 2))), 0))
+        FROM {FACT_TABLE} WITH (NOLOCK)
     """
     try:
         with get_engine().connect() as conn:

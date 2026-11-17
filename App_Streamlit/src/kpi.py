@@ -9,6 +9,9 @@ transaction_key) tetap lewat dbo.VW_TRANSAKSI.
 Semua tabel dibaca dengan WITH (NOLOCK) supaya dashboard tidak tertahan oleh
 transaksi lain (mis. ETL yang sedang berjalan). Catatan: NOLOCK = dirty read,
 jadi jangan membaca angka dashboard saat Proses ETL sedang berlangsung.
+
+Modul ini juga memuat validasi TEMPLATE upload raw data (TEMPLATE_COLUMNS,
+validate_template, read_upload, template_csv, reorder_to_template).
 """
 from datetime import date
 from typing import NamedTuple, Optional
@@ -26,6 +29,141 @@ FACT = "dbo.FACT_TRANSAKSI_EDC"
 NL = "WITH (NOLOCK)"
 TTL = 1800                       # cache juga dikosongkan otomatis oleh db.sync_cache()
 _HINT = " OPTION (MAXDOP 2, MAX_GRANT_PERCENT = 10)"   # batasi paralelisme DAN ukuran memory grant per query
+
+
+# ====================================================================
+# TEMPLATE UPLOAD RAW DATA
+# ====================================================================
+# Nama & urutan kolom harus persis seperti ini (case-sensitive, termasuk ejaan 'respone_code').
+TEMPLATE_COLUMNS = [
+    "RSON_CTNTS_INTN", "RSON_CTNTS_RSPN", "RSON_CTNTS_ISSUR", "ACQ_MB_MID",
+    "merchant_name_alz", "MID", "TID", "trx_date", "trx_time", "merchant_type",
+    "regional_performance", "card_type", "status_trx", "ACQ_MB_NO", "CARD_NO",
+    "sales_volume", "respone_code", "trx_type", "ONOFF", "USER_DECLINE",
+    "OFFCL_MER_NM", "ISSUER_NAME",
+]
+
+# Kolom yang isinya tidak boleh kosong (dipakai langsung oleh KPI dashboard).
+REQUIRED_VALUE_COLUMNS = [
+    "MID", "merchant_name_alz", "trx_date", "trx_time",
+    "regional_performance", "card_type", "status_trx", "sales_volume",
+]
+
+
+class TemplateResult(NamedTuple):
+    ok: bool                     # True bila tidak ada error (warning boleh ada)
+    errors: list                 # masalah yang HARUS diperbaiki sebelum upload
+    warnings: list               # catatan, upload tetap boleh dilanjutkan
+    missing: list                # kolom template yang tidak ditemukan sama sekali
+    extra: list                  # kolom di file yang tidak ada di template
+    wrong_name: dict             # {nama_di_file: nama_seharusnya} (beda huruf besar/kecil/spasi)
+
+
+def template_csv() -> bytes:
+    """File template kosong (hanya header) untuk diunduh; UTF-8 BOM agar aman dibuka di Excel."""
+    return (",".join(TEMPLATE_COLUMNS) + "\n").encode("utf-8-sig")
+
+
+def read_upload(file, nrows: Optional[int] = None) -> pd.DataFrame:
+    """Baca file upload (CSV/TXT/XLSX/XLS) sebagai teks apa adanya (dtype=str).
+    Delimiter CSV dideteksi otomatis (koma, titik koma, atau tab)."""
+    name = getattr(file, "name", "").lower()
+    if hasattr(file, "seek"):
+        file.seek(0)
+    if name.endswith((".xlsx", ".xlsm", ".xls")):
+        df = pd.read_excel(file, dtype=str, nrows=nrows)
+    else:
+        df = pd.read_csv(file, sep=None, engine="python", dtype=str,
+                         nrows=nrows, encoding="utf-8-sig")
+    if hasattr(file, "seek"):
+        file.seek(0)
+    return df
+
+
+def validate_template(df: pd.DataFrame) -> TemplateResult:
+    """Cek apakah kolom (dan isi dasar) df sesuai template.
+
+    ERROR   : kolom hilang, nama kolom beda huruf/spasi, kolom duplikat,
+              kolom wajib kosong, sales_volume bukan angka.
+    WARNING : kolom tambahan, urutan kolom beda, tanggal tidak terbaca, tanpa baris data.
+    """
+    errors, warnings = [], []
+    actual = [str(c) for c in df.columns]
+    expected_set = set(TEMPLATE_COLUMNS)
+    actual_set = set(actual)
+
+    # kolom duplikat
+    dup = sorted({c for c in actual if actual.count(c) > 1})
+    if dup:
+        errors.append("Kolom duplikat: " + ", ".join(dup))
+
+    # kolom yang namanya hampir sama (beda huruf besar/kecil atau spasi)
+    wrong_name: dict = {}
+    missing = []
+    for exp in TEMPLATE_COLUMNS:
+        if exp in actual_set:
+            continue
+        cand = next((a for a in actual
+                     if a not in expected_set and a not in wrong_name
+                     and a.strip().lower() == exp.lower()), None)
+        if cand is not None:
+            wrong_name[cand] = exp
+        else:
+            missing.append(exp)
+
+    if missing:
+        errors.append("Kolom wajib tidak ditemukan: " + ", ".join(missing))
+    if wrong_name:
+        errors.append("Nama kolom tidak sesuai template (huruf besar/kecil atau spasi): "
+                      + ", ".join(f"'{a}' → '{b}'" for a, b in wrong_name.items()))
+
+    extra = [a for a in actual if a not in expected_set and a not in wrong_name]
+    if extra:
+        warnings.append("Kolom tambahan di luar template (akan diabaikan): " + ", ".join(extra))
+
+    # urutan kolom (hanya relevan bila semua kolom sudah ada dengan nama benar)
+    if not missing and not wrong_name and not dup:
+        in_file = [c for c in actual if c in expected_set]
+        if in_file != TEMPLATE_COLUMNS:
+            warnings.append("Urutan kolom berbeda dari template (tidak masalah, "
+                            "akan disusun ulang otomatis).")
+
+    # isi data: hanya untuk kolom yang namanya sudah benar
+    if df.empty:
+        warnings.append("File tidak memiliki baris data (hanya header).")
+    else:
+        n = len(df)
+        for col in REQUIRED_VALUE_COLUMNS:
+            if col in actual_set and col not in dup:
+                s = df[col]
+                blank = int((s.isna() | (s.astype(str).str.strip() == "")).sum())
+                if blank:
+                    errors.append(f"Kolom '{col}' kosong pada {blank:,} dari {n:,} baris.")
+
+        if "sales_volume" in actual_set and "sales_volume" not in dup:
+            s = df["sales_volume"].dropna().astype(str).str.strip()
+            s = s[s != ""]
+            if len(s):
+                num = pd.to_numeric(s.str.replace(",", "", regex=False), errors="coerce")
+                bad = int(num.isna().sum())
+                if bad:
+                    errors.append(f"Kolom 'sales_volume' bukan angka pada {bad:,} baris.")
+
+        if "trx_date" in actual_set and "trx_date" not in dup:
+            s = df["trx_date"].dropna().astype(str).str.strip()
+            s = s[s != ""]
+            if len(s):
+                bad = int(pd.to_datetime(s, errors="coerce").isna().sum())
+                if bad:
+                    warnings.append(f"Kolom 'trx_date' tidak terbaca sebagai tanggal pada {bad:,} baris.")
+
+    return TemplateResult(ok=not errors, errors=errors, warnings=warnings,
+                          missing=missing, extra=extra, wrong_name=wrong_name)
+
+
+def reorder_to_template(df: pd.DataFrame) -> pd.DataFrame:
+    """Ambil hanya kolom template dengan urutan standar. Panggil SETELAH validate_template ok."""
+    return df[TEMPLATE_COLUMNS].copy()
 
 
 class F(NamedTuple):
