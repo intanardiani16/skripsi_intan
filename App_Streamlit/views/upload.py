@@ -1,9 +1,9 @@
 import pandas as pd
 import streamlit as st
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 
-from src import config, kpi, ui
-from src.db import ensure_schema, get_engine
+from src import config, etl, kpi, ui
+from src.db import ensure_schema_once, get_engine
 
 
 LANGKAH = [
@@ -130,235 +130,163 @@ def _template_checker():
             height=300,
         )
 
+# ------------------------------------------------- update data yang aman (tanpa duplikat)
+MODE_TAHUN = "Perbarui per tahun (disarankan)"
+MODE_SEMUA = "Ganti seluruh raw data"
+
+
+def _read_file(f) -> pd.DataFrame:
+    """Baca file sekali saja (hasilnya disimpan di session) agar pratinjau & upload konsisten."""
+    key = (f.name, f.size)
+    cached = st.session_state.get("_upload_cache")
+    if cached and cached[0] == key:
+        return cached[1]
+    f.seek(0)
+    if f.name.lower().endswith(".csv"):
+        df = pd.read_csv(f, dtype=str, sep=None, engine="python")
+    else:
+        df = pd.read_excel(f, dtype=str)
+    df.columns = [str(c).strip() for c in df.columns]
+    st.session_state["_upload_cache"] = (key, df)
+    return df
+
+
+def _db_dates(conn) -> pd.DataFrame:
+    """Jumlah baris RAW per nilai trx_date (apa adanya) + tahun hasil parsing."""
+    d = pd.read_sql(text(f"SELECT trx_date, COUNT_BIG(*) AS n FROM {config.RAW_TABLE} "
+                         f"GROUP BY trx_date"), conn)
+    d["tahun"] = etl.parse_trx_date(d["trx_date"]).dt.year if len(d) else pd.Series(dtype="float")
+    return d
+
+
+def _delete_years(conn, d: pd.DataFrame, years) -> int:
+    """Hapus baris RAW yang tanggalnya jatuh pada `years` (dalam transaksi yang sama dengan insert)."""
+    vals = d.loc[d["tahun"].isin(list(years)), "trx_date"].tolist()
+    if not vals:
+        return 0
+    stmt = text(f"DELETE FROM {config.RAW_TABLE} WHERE trx_date IN :v").bindparams(
+        bindparam("v", expanding=True))
+    n = 0
+    for i in range(0, len(vals), 1000):
+        n += conn.execute(stmt, {"v": vals[i:i + 1000]}).rowcount or 0
+    return n
+
+
+def _preview(df: pd.DataFrame, d_db: pd.DataFrame, mode: str):
+    """Tabel pratinjau: apa yang akan terjadi pada tiap tahun sebelum data disimpan."""
+    yr_file = etl.parse_trx_date(df["trx_date"]).dt.year
+    f_cnt = yr_file.value_counts().sort_index()
+    db_cnt = d_db.dropna(subset=["tahun"]).groupby("tahun")["n"].sum() if len(d_db) else pd.Series(dtype="int64")
+    rows = []
+    for y in sorted(set(f_cnt.index) | set(db_cnt.index)):
+        in_f, in_db = y in f_cnt.index, y in db_cnt.index
+        if mode == MODE_SEMUA:
+            aksi = "Data lama dihapus, diganti file" if in_db and in_f else \
+                   "Dihapus (tidak ada di file)" if in_db else "Baru"
+        else:
+            aksi = "Data lama diganti file" if in_db and in_f else \
+                   "Tidak diubah" if in_db else "Baru ditambahkan"
+        rows.append({"Tahun": int(y), "Baris di database": int(db_cnt.get(y, 0)),
+                     "Baris di file": int(f_cnt.get(y, 0)), "Tindakan": aksi})
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    return int(yr_file.isna().sum()), yr_file
+
+
 def render():
     ui.header("Data Management", "Upload Raw Log EDC MTI")
 
-    # Bagian cek template sekarang berada di halaman Upload Raw Data.
     _template_checker()
 
     with st.container(border=True):
         st.subheader("Upload File")
-        st.caption(
-            "Pilih file transaksi mentah dalam format .xlsx atau .csv."
-        )
+        st.caption("Pilih file transaksi mentah (.xlsx / .csv). Mitra mengirim data setiap akhir tahun, "
+                   "jadi sistem mengganti data **per tahun** agar upload ulang tidak menimbulkan data ganda.")
 
-        f = st.file_uploader(
-            "Drag & drop file di sini",
-            type=["xlsx", "csv"]
-        )
+        f = st.file_uploader("Drag & drop file di sini", type=["xlsx", "csv"])
+        mode = st.radio(
+            "Mode update data", [MODE_TAHUN, MODE_SEMUA],
+            captions=["Data lama pada tahun yang sama dengan isi file diganti; tahun lain tidak disentuh. "
+                      "Upload file yang sama berulang kali tetap menghasilkan data yang sama (tidak ganda).",
+                      "Semua raw data lama dihapus, lalu diisi dari file ini."])
+        ok_hapus = True
+        if mode == MODE_SEMUA:
+            ok_hapus = st.checkbox("Saya mengerti SEMUA raw data lama akan dihapus.")
 
-        replace = st.checkbox(
-            "Kosongkan raw data lama sebelum upload",
-            value=False
-        )
-
-        if st.button(
-            "Upload File",
-            type="primary",
-            disabled=f is None
-        ):
+        df = None
+        if f is not None:
             try:
-                with st.status(
-                    "Memproses file ...",
-                    expanded=True
-                ) as s:
+                df = _read_file(f)
+            except Exception as e:
+                st.error(f"File tidak dapat dibaca: {e}")
 
-                    # 1. Membaca file
-                    if f.name.lower().endswith(".csv"):
-                        df = pd.read_csv(
-                            f,
-                            dtype=str,
-                            sep=None,
-                            engine="python"
-                        )
-                    else:
-                        df = pd.read_excel(
-                            f,
-                            dtype=str
-                        )
+        if df is not None:
+            miss = [c for c in config.REQUIRED_COLUMNS if c not in df.columns]
+            if miss:
+                st.error("Kolom wajib tidak ditemukan: " + ", ".join(miss))
+                df = None
 
-                    # 2. Membersihkan nama kolom
-                    df.columns = [
-                        str(c).strip() for c in df.columns
-                    ]
+        n_bad_date = 0
+        if df is not None:
+            try:
+                ensure_schema_once()
+                with get_engine().connect() as conn:
+                    d_db = _db_dates(conn)
+                st.markdown("**Pratinjau (belum ada yang disimpan)**")
+                n_bad_date, _ = _preview(df, d_db, mode)
+                st.caption(f"File: {f.name} · {len(df):,} baris")
+                if n_bad_date:
+                    st.warning(f"{n_bad_date:,} baris tanggalnya tidak terbaca dan TIDAK akan diunggah "
+                               "(baris seperti ini pasti ditolak ETL).")
+            except Exception as e:
+                st.error(f"Gagal membuat pratinjau: {e}")
+                df = None
 
-                    st.write("### Pemeriksaan File")
-                    st.write("Nama file:", f.name)
-                    st.write(
-                        f"Jumlah baris file: {len(df):,}"
-                    )
-
-                    # 3. Validasi kolom wajib
-                    miss = [
-                        c for c in config.REQUIRED_COLUMNS
-                        if c not in df.columns
-                    ]
-
-                    if miss:
-                        s.update(
-                            label="Validasi gagal",
-                            state="error"
-                        )
-                        st.error(
-                            "Kolom wajib tidak ditemukan: "
-                            + ", ".join(miss)
-                        )
+        if st.button("Upload File", type="primary", disabled=(df is None or not ok_hapus)):
+            try:
+                with st.status("Memproses file ...", expanded=True) as s:
+                    data = df.copy()
+                    tahun = etl.parse_trx_date(data["trx_date"]).dt.year
+                    data = data[tahun.notna()]
+                    years = sorted(int(y) for y in tahun.dropna().unique())
+                    if data.empty:
+                        s.update(label="Validasi gagal", state="error")
+                        st.error("Tidak ada baris dengan tanggal yang terbaca.")
                         return
 
-                    # 4. Pemeriksaan kolom tanggal
-                    date_col = next(
-                        (
-                            c for c in [
-                                "TRX_DATE",
-                                "trx_date"
-                            ]
-                            if c in df.columns
-                        ),
-                        None
-                    )
-
-                    if date_col:
-                        tanggal = df[date_col].astype(str).str.strip()
-
-                        st.write(
-                            "Contoh tanggal:",
-                            tanggal.head(10).tolist()
-                        )
-
-                        st.write(
-                            "Jumlah tanggal 2024:",
-                            tanggal.str.contains(
-                                "2024",
-                                na=False
-                            ).sum()
-                        )
-
-                        st.write(
-                            "Jumlah tanggal 2025:",
-                            tanggal.str.contains(
-                                "2025",
-                                na=False
-                            ).sum()
-                        )
-
-                        if tanggal.str.contains(
-                            "2025",
-                            na=False
-                        ).sum() == 0:
-                            st.warning(
-                                "Tidak ditemukan tanggal tahun 2025 "
-                                "pada file yang dibaca."
-                            )
-
-                    else:
-                        st.warning(
-                            "Kolom tanggal TRX_DATE tidak ditemukan. "
-                            "Periksa nama kolom tanggal pada file."
-                        )
-
-                    # 5. Melengkapi kolom RAW
                     for c in config.RAW_COLUMNS:
-                        if c not in df.columns:
-                            df[c] = None
-
-                    df = df[config.RAW_COLUMNS]
-
-                    # Mengubah NaN menjadi None
-                    df = df.astype(object).where(
-                        pd.notna(df),
-                        None
-                    )
-
-                    st.write(
-                        f"Data siap disimpan: {len(df):,} baris"
-                    )
-
-                    # 6. Memastikan tabel tersedia
-                    ensure_schema()
+                        if c not in data.columns:
+                            data[c] = None
+                    data = data[config.RAW_COLUMNS]
+                    data = data.astype(object).where(pd.notna(data), None)
 
                     engine = get_engine()
+                    st.write(f"Menyimpan {len(data):,} baris (tahun {', '.join(map(str, years))}) ...")
+                    # Hapus + insert dalam SATU transaksi: gagal di tengah jalan = data lama utuh.
+                    with engine.begin() as conn:
+                        if mode == MODE_SEMUA:
+                            deleted = conn.execute(text(f"DELETE FROM {config.RAW_TABLE}")).rowcount or 0
+                        else:
+                            deleted = _delete_years(conn, _db_dates(conn), years)
+                        data.to_sql("RAW_HISTORY_MERCHANT", conn, schema="dbo",
+                                    if_exists="append", index=False, **etl._insert_kwargs(engine))
 
-                    # 7. Menghapus data lama hanya jika dipilih
-                    if replace:
-                        with engine.begin() as conn:
-                            conn.execute(
-                                text(
-                                    f"DELETE FROM {config.RAW_TABLE}"
-                                )
-                            )
-
-                    # 8. Menambahkan data ke SQL Server
-                    df.to_sql(
-                        "RAW_HISTORY_MERCHANT",
-                        engine,
-                        schema="dbo",
-                        if_exists="append",
-                        index=False,
-                        chunksize=5000
-                    )
-
-                    # 9. Memeriksa data setelah upload
                     with engine.connect() as conn:
-                        result = conn.execute(
-                            text("""
-                                SELECT
-                                    COUNT(*) AS total_data,
-                                    SUM(
-                                        CASE
-                                            WHEN trx_date LIKE '%2024%'
-                                            THEN 1 ELSE 0
-                                        END
-                                    ) AS data_2024,
-                                    SUM(
-                                        CASE
-                                            WHEN trx_date LIKE '%2025%'
-                                            THEN 1 ELSE 0
-                                        END
-                                    ) AS data_2025
-                                FROM dbo.RAW_HISTORY_MERCHANT
-                            """)
-                        ).mappings().first()
-
-                    s.update(
-                        label="Upload berhasil!",
-                        state="complete"
-                    )
-
-                    st.success(
-                        f"{len(df):,} baris berhasil ditambahkan."
-                    )
-
-                    st.write("### Ringkasan RAW Database")
-
-                    col1, col2, col3 = st.columns(3)
-
-                    col1.metric(
-                        "Total Data",
-                        f"{result['total_data']:,}"
-                    )
-
-                    col2.metric(
-                        "Data 2024",
-                        f"{result['data_2024'] or 0:,}"
-                    )
-
-                    col3.metric(
-                        "Data 2025",
-                        f"{result['data_2025'] or 0:,}"
-                    )
-
-                    if not result["data_2025"]:
-                        st.warning(
-                            "Data 2025 belum terdeteksi di database. "
-                            "Periksa hasil pemeriksaan tanggal file."
-                        )
+                        after = _db_dates(conn)
+                    s.update(label="Upload berhasil!", state="complete")
 
                 st.cache_data.clear()
+                st.session_state.pop("_upload_cache", None)
+                st.success(f"{len(data):,} baris disimpan. {deleted:,} baris lama pada periode yang sama "
+                           f"dihapus/diganti, sehingga tidak ada data ganda.")
+                ring = after.dropna(subset=["tahun"]).groupby("tahun")["n"].sum()
+                st.write("### Ringkasan RAW Database")
+                cols = st.columns(len(ring) + 1)
+                cols[0].metric("Total Data", f"{int(after['n'].sum()):,}")
+                for col, (y, n) in zip(cols[1:], ring.items()):
+                    col.metric(f"Data {int(y)}", f"{int(n):,}")
+                st.info("Langkah berikutnya: buka menu **Proses ETL** agar dashboard memakai data terbaru.")
 
             except Exception as e:
-                st.error(
-                    f"Terjadi kesalahan saat upload: {str(e)}"
-                )
+                st.error(f"Terjadi kesalahan saat upload: {e}")
 
-    # 10. Alur Sistem (versi ringkas)
     _alur_sistem()

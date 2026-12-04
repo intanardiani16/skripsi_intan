@@ -15,6 +15,19 @@ def _pdf(title, rows) -> bytes:
     return bytes(p.output())
 
 
+def _tahun_lalu(d: date) -> date:
+    """Tanggal yang sama di tahun sebelumnya (29 Februari -> 28 Februari).
+    Sebelumnya hari dipotong ke 28 sehingga 31 Des menjadi 28 Des dan growth tidak sama dengan dashboard."""
+    try:
+        return d.replace(year=d.year - 1)
+    except ValueError:
+        return d.replace(year=d.year - 1, day=28)
+
+
+def _tgl(d: date) -> str:
+    return d.strftime("%d/%m/%Y")
+
+
 def render():
     ui.header("Reporting", "Laporan KPI")
     with st.container(border=True):
@@ -29,21 +42,28 @@ def render():
         wil = c3.selectbox("Wilayah", ["Semua Wilayah"] + regs)
         w = None if wil == "Semua Wilayah" else wil
 
+    if d1 > d2:
+        st.warning("Periode awal harus sebelum atau sama dengan periode akhir.")
+        return
+
     try:
         f = kpi.F(d1, d2, w)
-        prev = kpi.F(date(d1.year - 1, d1.month, min(d1.day, 28)), date(d2.year - 1, d2.month, min(d2.day, 28)), w)
+        prev = kpi.F(_tahun_lalu(d1), _tahun_lalu(d2), w)
         sales, appr = kpi.total_sales(f), kpi.approval_rate(f)
         g = kpi.sales_growth(sales, kpi.total_sales(prev))
         trx = int(kpi.card_distribution(f)["n"].sum())
     except Exception:
         st.info("Data Mart belum tersedia."); return
 
-    rows = [("Total Transaksi", f"{trx:,}"), ("Total Sales Volume", ui.rupiah_short(sales)),
-            ("Approval Rate", "n/a" if appr is None else f"{appr:.1f}%"),
-            ("Sales Growth (YoY)", "n/a" if g is None else f"{g:+.1f}%")]
+    # Semua angka lewat ui.num / ui.pct / ui.rupiah_short supaya sama dengan dashboard
+    rows = [("Total Transaksi", ui.num(trx)),
+            ("Total Sales Volume", ui.rupiah_short(sales)),
+            ("Approval Rate", "n/a" if appr is None else ui.pct(appr)),
+            ("Sales Growth (YoY)", "n/a" if g is None else ui.pct(g, 2, True))]
     with st.container(border=True):
-        st.markdown(f"**Business Intelligence Report** — {d1} s/d {d2}")
+        st.markdown(f"**Business Intelligence Report** — {_tgl(d1)} s/d {_tgl(d2)}")
         for col, (k, v) in zip(st.columns(4), rows):
             col.metric(k, v)
-    st.download_button("⭳ Download PDF", _pdf(f"Business Intelligence Report {d1} - {d2}", rows),
+    st.download_button("⭳ Download PDF",
+                       _pdf(f"Business Intelligence Report {_tgl(d1)} - {_tgl(d2)}", rows),
                        "laporan_bi.pdf", "application/pdf", type="primary")

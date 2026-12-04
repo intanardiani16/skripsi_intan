@@ -96,15 +96,59 @@ def kpi_card(title: str, value: str, sub: str = "", red: bool = False):
                 f"<div class='v'>{value}</div><div class='s'>{sub}</div></div>", unsafe_allow_html=True)
 
 
+# ---------------------------------------------------------------------------
+# FORMAT ANGKA - SATU-SATUNYA TEMPAT PENGATURAN (berlaku di seluruh dashboard)
+#   Gaya Indonesia : ribuan = titik (1.000)   desimal = koma (10,09)
+#   Ingin gaya internasional?  ganti menjadi  THOUSAND_SEP = ","  dan  DECIMAL_SEP = "."
+# ---------------------------------------------------------------------------
+THOUSAND_SEP = "."
+DECIMAL_SEP = ","
+DEC_SHORT = 2          # desimal untuk Rp ... Jt / M / T :  2 -> Rp 81,92 M  |  1 -> Rp 81,9 M
+
+_SWAP = str.maketrans({",": THOUSAND_SEP, ".": DECIMAL_SEP})
+
+
+def num(x, dec: int = 0, sign: bool = False) -> str:
+    """Angka umum: num(20135) -> '20.135' ; num(12.345, 2) -> '12,35' ; sign=True -> '+0,52'."""
+    return format(x, f"{'+' if sign else ''},.{dec}f").translate(_SWAP)
+
+
+def pct(x, dec: int = 1, sign: bool = False) -> str:
+    """Persen: pct(95.93) -> '95,9%' ; pct(0.52, 2, True) -> '+0,52%'."""
+    return num(x, dec, sign) + "%"
+
+
 def rupiah_short(x: float) -> str:
+    """Rp 10,09 Jt | Rp 81,92 M | Rp 2,30 T | Rp 1.000"""
     for div, suf in ((1e12, "T"), (1e9, "M"), (1e6, "Jt")):
         if abs(x) >= div:
-            return f"Rp {x / div:,.2f} {suf}".replace(",", "X").replace(".", ",").replace("X", ".")
-    return f"Rp {x:,.0f}".replace(",", ".")
+            return f"Rp {num(x / div, DEC_SHORT)} {suf}"
+    return f"Rp {num(x)}"
 
 
 def rupiah(x: float) -> str:
-    return f"Rp {x:,.0f}".replace(",", ".")
+    """Rp 1.234.567"""
+    return f"Rp {num(x)}"
+
+
+def fmt_table(df, dec=(), pct=()):
+    """Styler untuk st.dataframe (angka mengikuti pengaturan di atas, bukan locale browser).
+    - kolom angka biasa -> 0 desimal ; kolom di `dec` atau `pct` -> 2 desimal ; NaN -> 'n/a'."""
+    fmt = {}
+    for c in df.select_dtypes("number").columns:
+        d = 2 if (c in dec or c in pct) else 0
+        fmt[c] = (lambda v, d=d: num(v, d))
+    return df.style.format(fmt, na_rep="n/a")
+
+
+def fmt_fig(fig, axis: str = "y"):
+    """Seragamkan angka pada grafik Plotly (sumbu & hover). Plotly: separators = desimal + ribuan."""
+    fig.update_layout(separators=DECIMAL_SEP + THOUSAND_SEP)
+    if axis in ("y", "both"):
+        fig.update_yaxes(tickformat=",.0f", hoverformat=",.0f")
+    if axis in ("x", "both"):
+        fig.update_xaxes(tickformat=",.0f", hoverformat=",.0f")
+    return fig
 
 
 @st.dialog("Konfirmasi logout")

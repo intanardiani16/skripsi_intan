@@ -4,6 +4,7 @@ from datetime import date
 import numpy as np
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 
 from src import config, db, evaluasi, kpi, ui
@@ -15,7 +16,9 @@ MAP_CFG = {"displayModeBar": False, "scrollZoom": True}
 TABLE_LIMIT = 500          # batas baris yang dikirim ke browser
 NAV = ["Overview", "RFM Merchant", "Perbandingan Sales Harian", "Sales Growth Analysis",
        "Evaluasi Sistem"]
-INDONESIA_CENTER = {"lat": -2.5, "lon": 118.0}
+# Batas tampilan peta: hanya Indonesia (Sabang - Merauke, Miangas - Pulau Rote), landscape
+MAP_LON = [94.5, 141.5]
+MAP_LAT = [-11.5, 6.5]
 
 
 # ------------------------------------------------------------------ helpers UI
@@ -74,46 +77,67 @@ def _regional_table(fb, fc, base, cur) -> pd.DataFrame:
 
 # ------------------------------------------------------------------------ peta
 def _region_map(reg: pd.DataFrame):
-    """Peta interaktif (zoom/geser, responsif) memakai tile Carto, tanpa API key.
-    Ukuran bubble = sales, warna = kontribusi %."""
+    """Peta KHUSUS INDONESIA (landscape). Hanya poligon Indonesia yang digambar, negara
+    lain (Malaysia, dll.) tidak ditampilkan. Ukuran bubble = sales, warna = kontribusi %."""
     geo = reg.dropna(subset=["lat", "lon"]).copy()
     if geo.empty:
         st.info("Koordinat wilayah belum tersedia untuk filter ini.")
         return
     geo["sales"] = geo["sales"].astype(float)
     geo["pct"] = geo["pct"].astype(float)
-    geo["_size"] = geo["sales"].clip(lower=1)
 
-    if len(geo) == 1:
-        center = {"lat": float(geo.iloc[0]["lat"]), "lon": float(geo.iloc[0]["lon"])}
-        zoom = 6
-    else:
-        center, zoom = INDONESIA_CENTER, 3.3
+    max_px = 46
+    sizeref = 2.0 * max(geo["sales"].max(), 1.0) / (max_px ** 2)
+    hover = [f"<b>{r}</b><br>Kontribusi: {ui.pct(p)}<br>Sales: {ui.rupiah(s_)}"
+             for r, p, s_ in zip(geo["region"], geo["pct"], geo["sales"])]
 
-    common = dict(
-        lat="lat", lon="lon", size="_size", color="pct", hover_name="region",
-        hover_data={"pct": ":.1f", "sales": ":,.0f", "_size": False, "lat": False, "lon": False},
-        # skala hangat supaya kontras di atas citra satelit
-        color_continuous_scale=["#fde047", "#f97316", "#dc2626"],
-        size_max=46, opacity=0.88, center=center, zoom=zoom, height=380,
-        labels={"pct": "Kontribusi %", "sales": "Sales"},
-    )
-    # Mode satelit saja: tanpa basemap OSM/Carto, hanya citra Esri + label wilayah transparan
-    sat_layers = [
-        {"below": "traces", "sourcetype": "raster", "sourceattribution": "Esri, Maxar, Earthstar Geographics",
-         "source": ["https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"]},
-        {"below": "traces", "sourcetype": "raster", "sourceattribution": "Esri",
-         "source": ["https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}"]},
-    ]
-    if hasattr(px, "scatter_map"):                      # plotly >= 5.24
-        fig = px.scatter_map(geo, map_style="white-bg", **common)
-        fig.update_layout(map_layers=sat_layers)
-    else:                                               # plotly lama
-        fig = px.scatter_mapbox(geo, mapbox_style="white-bg", **common)
-        fig.update_layout(mapbox_layers=sat_layers)
-    fig.update_layout(margin=dict(l=0, r=0, t=0, b=0),
-                      coloraxis_colorbar=dict(title="%", thickness=10, len=0.7))
-    st.plotly_chart(fig, width="stretch", config=MAP_CFG)
+    fig = go.Figure()
+    # 1) siluet Indonesia saja (ISO-3 'IDN')
+    fig.add_trace(go.Choropleth(
+        locations=["IDN"], z=[0], locationmode="ISO-3",
+        colorscale=[[0, "#dbe4ee"], [1, "#dbe4ee"]], showscale=False,
+        marker=dict(line=dict(color="#64748b", width=0.8)), hoverinfo="skip"))
+    # 2) bubble per provinsi
+    fig.add_trace(go.Scattergeo(
+        lat=geo["lat"], lon=geo["lon"], mode="markers", text=hover,
+        hovertemplate="%{text}<extra></extra>",
+        marker=dict(size=geo["sales"], sizemode="area", sizeref=sizeref, sizemin=7,
+                    color=geo["pct"], colorscale=["#fde047", "#f97316", "#dc2626"],
+                    cmin=0, opacity=0.9, line=dict(width=1, color="white"),
+                    colorbar=dict(title="Kontribusi %", thickness=10, len=0.75))))
+    fig.update_geos(
+        visible=False, resolution=50, projection_type="mercator",
+        lonaxis_range=MAP_LON, lataxis_range=MAP_LAT,       # fokus Indonesia, semua wilayah terlihat
+        bgcolor="rgba(0,0,0,0)")
+    fig.update_layout(height=340, margin=dict(l=0, r=0, t=0, b=0), dragmode=False,
+                      separators=ui.DECIMAL_SEP + ui.THOUSAND_SEP, paper_bgcolor="rgba(0,0,0,0)")
+    st.plotly_chart(fig, width="stretch", config=PLOT_CFG)
+
+
+# ------------------------------------------------------ penjelasan RFM (dashboard)
+def _rfm_guide():
+    """Penjelasan cara penilaian RFM & aturan segmentasi. Angka diambil dari src/config.py
+    supaya penjelasan SELALU sama dengan perhitungan."""
+    r1, r2 = config.R_BINS
+    f1, f2 = config.F_BINS
+    m1, m2 = config.M_BINS
+    with st.expander("ℹ️ Cara penilaian RFM & aturan segmentasi merchant", expanded=False):
+        st.markdown("**1. Parameter RFM** — tiap parameter diberi skor 1–3 (3 = terbaik).")
+        st.markdown(
+            "| Parameter | Keterangan | Skor 3 | Skor 2 | Skor 1 |\n"
+            "|---|---|---|---|---|\n"
+            f"| **Recency (R)** | Jarak hari dari transaksi terakhir merchant | ≤ {r1} hari | {r1 + 1}–{r2} hari | > {r2} hari |\n"
+            f"| **Frequency (F)** | Jumlah transaksi merchant | ≥ {ui.num(f2)} | {ui.num(f1)}–{ui.num(f2 - 1)} | < {ui.num(f1)} |\n"
+            f"| **Monetary (M)** | Total nominal sales volume | ≥ Rp {ui.num(m2)} | Rp {ui.num(m1)}–{ui.num(m2 - 1)} | < Rp {ui.num(m1)} |")
+        st.markdown("**2. Kategori segmentasi** — berdasarkan Total Skor = R + F + M (rentang 3–9).")
+        st.markdown(
+            "| Segmen | Total Skor | Keterangan |\n"
+            "|---|---|---|\n"
+            "| **Champion** | 8–9 | Merchant unggulan dengan aktivitas dan nilai transaksi tinggi |\n"
+            "| **Loyal** | 6–7 | Merchant aktif dengan kontribusi transaksi stabil |\n"
+            "| **Potensial** | 4–5 | Merchant yang masih memiliki peluang peningkatan transaksi |\n"
+            "| **Dormant** | 3 | Merchant pasif dengan aktivitas transaksi rendah |")
+        st.caption("Dihitung dari transaksi Approved pada Tahun Data, Wilayah, dan Kartu yang dipilih.")
 
 
 # ------------------------------------------------------------- Sales Growth tab
@@ -142,7 +166,7 @@ def _growth_tab(yrs, w, k):
         m1, m2, m3 = st.columns(3)
         m1.metric(f"Sales {base}", ui.rupiah_short(sb))
         m2.metric(f"Sales {cur}", ui.rupiah_short(sc))
-        m3.metric("Sales Growth", "n/a" if g is None else f"{g:+,.2f}%")
+        m3.metric("Sales Growth", "n/a" if g is None else ui.pct(g, 2, True))
         st.divider()
 
         st.markdown("#### Monthly Sales Comparison")
@@ -151,9 +175,10 @@ def _growth_tab(yrs, w, k):
                       color_discrete_sequence=[RED, BLUE],
                       labels={"value": "Sales Volume", "variable": "Tahun"})
         fig.update_layout(height=380, hovermode="x unified", margin=dict(l=0, r=0, t=10, b=0))
+        ui.fmt_fig(fig)
         st.plotly_chart(fig, width="stretch", config=PLOT_CFG)
-        st.dataframe(mon[["Bulan", f"Sales {base}", f"Sales {cur}", "Growth (%)"]],
-                     hide_index=True, width="stretch")
+        st.dataframe(ui.fmt_table(mon[["Bulan", f"Sales {base}", f"Sales {cur}", "Growth (%)"]],
+                                  pct=("Growth (%)",)), hide_index=True, width="stretch")
         st.divider()
 
         st.markdown("#### Regional Sales Comparison")
@@ -162,8 +187,10 @@ def _growth_tab(yrs, w, k):
                      color_discrete_sequence=[RED, BLUE],
                      labels={"value": "Sales Volume", "variable": "Tahun", "region": "Wilayah"})
         fig.update_layout(height=400, margin=dict(l=0, r=0, t=10, b=0))
+        ui.fmt_fig(fig)
         st.plotly_chart(fig, width="stretch", config=PLOT_CFG)
-        st.dataframe(reg.rename(columns={"region": "Wilayah"}), hide_index=True, width="stretch")
+        st.dataframe(ui.fmt_table(reg.rename(columns={"region": "Wilayah"}), pct=("Growth (%)",)),
+                     hide_index=True, width="stretch")
         st.caption(f"Growth = (Sales {cur} − Sales {base}) / Sales {base} × 100%  [Rumus 1]")
         return
 
@@ -173,8 +200,8 @@ def _growth_tab(yrs, w, k):
     appr = kpi.approval_rate(f)
     m1, m2, m3 = st.columns(3)
     m1.metric(f"Total Sales {y}", ui.rupiah_short(s))
-    m2.metric("Approval Rate", "n/a" if appr is None else f"{appr:.1f}%")
-    m3.metric("Wilayah Teratas", "n/a" if reg.empty else f"{reg.iloc[0]['region']} ({reg.iloc[0]['pct']:.1f}%)")
+    m2.metric("Approval Rate", "n/a" if appr is None else ui.pct(appr))
+    m3.metric("Wilayah Teratas", "n/a" if reg.empty else f"{reg.iloc[0]['region']} ({ui.pct(reg.iloc[0]['pct'])})")
     st.divider()
 
     st.markdown(f"#### Monthly Sales {y}")
@@ -183,42 +210,47 @@ def _growth_tab(yrs, w, k):
     fig = px.bar(mon, x="Bulan", y="sales", color_discrete_sequence=[RED if y == base else BLUE],
                  labels={"sales": "Sales Volume"})
     fig.update_layout(height=360, margin=dict(l=0, r=0, t=10, b=0))
+    ui.fmt_fig(fig)
     st.plotly_chart(fig, width="stretch", config=PLOT_CFG)
 
     st.markdown(f"#### Regional Sales {y}")
     fig = px.bar(reg, x="region", y="sales", color_discrete_sequence=[RED if y == base else BLUE],
                  labels={"region": "Wilayah", "sales": "Sales Volume"})
     fig.update_layout(height=380, margin=dict(l=0, r=0, t=10, b=0))
+    ui.fmt_fig(fig)
     st.plotly_chart(fig, width="stretch", config=PLOT_CFG)
-    st.dataframe(reg[["region", "sales", "pct"]].rename(
+    st.dataframe(ui.fmt_table(reg[["region", "sales", "pct"]].rename(
         columns={"region": "Wilayah", "sales": "Sales", "pct": "Kontribusi %"}),
-        hide_index=True, width="stretch")
+        pct=("Kontribusi %",)), hide_index=True, width="stretch")
     st.caption("Kontribusi % = Regional Sales Volume / Total Sales Volume × 100%  [Rumus 2]")
 
 
 # ------------------------------------------------------------------- Overview
 def _overview(ft):
-    l, r = st.columns(2)
-    with l, _box("REGIONAL PERFORMANCE (Kontribusi Wilayah %)"):
+    # Baris 1: peta Indonesia landscape selebar halaman
+    with _box("REGIONAL PERFORMANCE (Kontribusi Wilayah %)"):
         reg = kpi.regional_contribution(ft)
         _region_map(reg)
-        st.dataframe(reg[["region", "sales", "pct"]].head(5).rename(
+        st.dataframe(ui.fmt_table(reg[["region", "sales", "pct"]].head(5).rename(
             columns={"region": "Wilayah", "sales": "Sales", "pct": "Kontribusi %"}),
-            hide_index=True, width="stretch")
-    with r, _box("TOP MERCHANT CATEGORIES BY SALES VOLUME"):
+            pct=("Kontribusi %",)), hide_index=True, width="stretch")
+
+    l, r = st.columns(2)
+    with l, _box("TOP MERCHANT CATEGORIES BY SALES VOLUME"):
         fig = px.bar(kpi.category_sales(ft), x="sales", y="merchant_type", orientation="h",
                      color_discrete_sequence=[BLUE])
-        fig.update_layout(margin=dict(l=0, r=0, t=0, b=0), height=470,
+        fig.update_layout(margin=dict(l=0, r=0, t=0, b=0), height=300,
                           xaxis_title=None, yaxis_title=None)
+        ui.fmt_fig(fig, axis="x")
         st.plotly_chart(fig, width="stretch", config=PLOT_CFG)
-
-    l, r = st.columns([1, 1.6])
-    with l, _box("PAYMENT CARD DISTRIBUTION (DEBIT & CREDIT CARD)"):
+    with r, _box("PAYMENT CARD DISTRIBUTION (DEBIT & CREDIT CARD)"):
         fig = px.pie(kpi.card_distribution(ft), names="card_type", values="n", hole=.6,
                      color_discrete_sequence=[RED, BLUE])
-        fig.update_layout(margin=dict(l=0, r=0, t=0, b=0), height=260)
+        fig.update_layout(margin=dict(l=0, r=0, t=0, b=0), height=300,
+                          separators=ui.DECIMAL_SEP + ui.THOUSAND_SEP)
         st.plotly_chart(fig, width="stretch", config=PLOT_CFG)
-    with r, _box("LATEST TRANSACTION DETAILS"):
+
+    with _box("LATEST TRANSACTION DETAILS"):
         lt = kpi.latest_transactions(ft)
         lt["sales_volume"] = lt["sales_volume"].astype(float).map(ui.rupiah)
         st.dataframe(lt.rename(columns={
@@ -232,17 +264,20 @@ def _overview(ft):
 def _rfm(ft):
     st.caption("Recency = hari sejak transaksi terakhir, Frequency = jumlah transaksi, "
                "Monetary = total sales. Batas skor diatur di src/config.py.")
+    _rfm_guide()
     df = kpi.rfm(ft)
     if df.empty:
         st.info("Tidak ada data untuk filter ini.")
         return
     x, y = st.columns([1, 2])
-    x.dataframe(df["segmen"].value_counts().reset_index(), hide_index=True, width="stretch")
+    seg = df["segmen"].value_counts().reset_index()
+    seg.columns = ["Segmen", "Jumlah Merchant"]
+    x.dataframe(ui.fmt_table(seg), hide_index=True, width="stretch")
     top = df.sort_values("monetary", ascending=False).head(TABLE_LIMIT)
-    y.dataframe(top[["MID", "merchant_name_alz", "recency", "frequency", "monetary",
-                     "R", "F", "M", "segmen"]],
+    y.dataframe(ui.fmt_table(top[["MID", "merchant_name_alz", "recency", "frequency", "monetary",
+                                  "R", "F", "M", "segmen"]]),
                 hide_index=True, width="stretch", height=300)
-    y.caption(f"Menampilkan {len(top):,} merchant dengan monetary tertinggi dari {len(df):,} merchant.")
+    y.caption(f"Menampilkan {ui.num(len(top))} merchant dengan monetary tertinggi dari {ui.num(len(df))} merchant.")
 
 
 # ----------------------------------------------------- Perbandingan sales harian
@@ -263,7 +298,7 @@ def _harian(t):
     if rentang_ok and m.empty:
         st.warning("Tidak ada merchant dengan transaksi pada rentang ini. Ubah rentang tanggal.")
     elif rentang_ok:
-        st.caption(f"{len(m):,} merchant punya transaksi Approved pada rentang ini "
+        st.caption(f"{ui.num(len(m))} merchant punya transaksi Approved pada rentang ini "
                    f"(diurutkan dari hari aktif terbanyak, maksimal 1.000 teratas).")
 
     pick = st.multiselect("Pilih 2–5 merchant", m["label"].tolist(), max_selections=5,
@@ -282,12 +317,13 @@ def _harian(t):
                      labels={"sales": "Sales Volume", "tanggal": "Tanggal",
                              "merchant_name_alz": "Merchant"})
         fig.update_layout(height=420, hovermode="x unified", margin=dict(l=0, r=0, t=10, b=0))
+        ui.fmt_fig(fig)
         st.plotly_chart(fig, width="stretch", config=PLOT_CFG)
 
         pv = ds.pivot_table(index=["tanggal", "nama_hari"], columns="merchant_name_alz",
                             values="sales", fill_value=0)
         pv["Dominan"] = pv.idxmax(axis=1)
-        st.dataframe(pv, width="stretch")
+        st.dataframe(ui.fmt_table(pv), width="stretch")
 
 
 # --------------------------------------------------------------------- render
@@ -311,7 +347,7 @@ def render():
         st.rerun()
 
     c1, c2, c3 = st.columns(3)
-    t = c1.selectbox("Tahun Dashboard", yrs, index=len(yrs) - 1)
+    t = c1.selectbox("Tahun Data", yrs, index=len(yrs) - 1)
     wil = c2.selectbox("Wilayah", ["All Indonesia"] + kpi.regions())
     kar = c3.selectbox("Kartu", ["Kredit & Debit", "Credit", "Debit"])
     w = None if wil == "All Indonesia" else wil
@@ -334,10 +370,10 @@ def render():
     _kpi_css()
     a, b, c, d, e = st.columns(5)
     with a: _kpi("Total Sales Volume", ui.rupiah_short(s_t), f"Transaksi approved {t}")
-    with b: _kpi("YoY Sales Growth", "n/a" if growth is None else f"{growth:+,.1f}%", g_sub)
-    with c: _kpi("Transaction Approval Rate", "n/a" if appr is None else f"{appr:.1f}%", "Approved / Total")
-    with d: _kpi("Merchant Aktif", f"{act:,}", f"Transaksi dalam {config.ACTIVE_DAYS} hari terakhir")
-    with e: _kpi("Merchant Tidak Aktif", f"{inact:,}",
+    with b: _kpi("YoY Sales Growth", "n/a" if growth is None else ui.pct(growth, 2, True), g_sub)   # 2 desimal, sama dgn tab Sales Growth
+    with c: _kpi("Transaction Approval Rate", "n/a" if appr is None else ui.pct(appr), "Approved / Total")
+    with d: _kpi("Merchant Aktif", ui.num(act), f"Transaksi dalam {config.ACTIVE_DAYS} hari terakhir")
+    with e: _kpi("Merchant Tidak Aktif", ui.num(inact),
                  f"Tanpa transaksi {config.ACTIVE_DAYS} hari terakhir", red=True)
 
     st.markdown("<div style='height: 20px;'></div>", unsafe_allow_html=True)
